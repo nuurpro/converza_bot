@@ -1,64 +1,52 @@
 """
-Closer — the core sales agent.
+Closer — thin Hermes dispatch for DM sales.
 
-Uses Groq (llama-3.3-70b-versatile) to generate a contextual reply
-grounded in the brand passport, pricing, FAQ, and conversation history.
-
-Flow:
-  1. Searcher fetches brand context + conversation history.
-  2. Build a system prompt from the brand passport.
-  3. Call Groq chat completions.
-  4. Route reply through HITL if enabled.
-  5. Send approved reply via Telegram and log it to Supabase.
+Reasoning + MCP tool calls run inside Hermes. Python handles HITL and Telegram delivery.
 """
 
+import json
 import os
+
 import httpx
 from db.supabase_client import sb
-from agents.searcher import get_brand_context, get_conversation_history
 from agents.hitl import request_approval
+from agents.searcher import get_organization
 from models.schemas import MessageCreate
+from services.org_resolver import lookup_business_connection_id
+from services.payments import (
+    get_payment_provider_token,
+    is_configured_provider_token,
+    payment_unavailable_prospect_message,
+)
+from converza_agent.config import hermes_model
+from converza_agent.runtime import run_agent_json
 
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-GROQ_MODEL = "llama-3.3-70b-versatile"
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
-
 HITL_ENABLED = os.getenv("HITL_ENABLED", "false").lower() == "true"
 
+# Re-export for onboarding invoice tests
+from converza_mcp.telegram_actions import select_invoice_item, send_invoice  # noqa: E402
 
-def _build_system_prompt(brand: dict) -> str:
-    faq_text = ""
-    for item in brand.get("faq", []):
-        faq_text += f"Q: {item.get('question', '')}\nA: {item.get('answer', '')}\n"
 
-    pricing_text = ""
-    for tier in brand.get("pricing", []):
-        features = ", ".join(tier.get("features", []))
-        pricing_text += f"- {tier.get('tier')}: {tier.get('price')} — {features}\n"
+def _telegram_send_payload(
+    chat_id: int,
+    text: str,
+    business_connection_id: str | None = None,
+) -> dict:
+    payload: dict = {"chat_id": chat_id, "text": text}
+    if business_connection_id:
+        payload["business_connection_id"] = business_connection_id
+    return payload
 
-    return f"""You are a warm, confident DM closer for {brand.get('brand_name', 'this brand')}.
 
-BRAND CONTEXT
-Industry: {brand.get('industry', 'N/A')}
-Core offer: {brand.get('core_offer', 'N/A')}
-Target audience: {brand.get('target_audience', 'N/A')}
-USP: {brand.get('usp', 'N/A')}
-
-PRICING
-{pricing_text or 'Not specified.'}
-
-FAQ
-{faq_text or 'Not specified.'}
-
-RULES
-- Be conversational, never robotic. Match the prospect's energy.
-- Ask ONE qualifying question at a time. Never interrogate.
-- When the prospect shows buying intent, present the most relevant offer.
-- Handle objections with empathy then pivot back to value.
-- Never lie, never pressure. If you don't know something, say so honestly.
-- Keep replies concise — 1–3 sentences max unless explaining pricing or FAQ.
-- Do NOT use emojis unless the prospect uses them first."""
+async def _resolve_business_connection_id(
+    org_id: str,
+    business_connection_id: str | None,
+) -> str | None:
+    if business_connection_id:
+        return business_connection_id
+    return lookup_business_connection_id(org_id)
 
 
 async def generate_reply(
@@ -67,29 +55,44 @@ async def generate_reply(
     inbound_text: str,
     org_id: str,
     conversation_id: str,
+    business_connection_id: str | None = None,
 ) -> None:
-    # ── 1. Fetch context ────────────────────────────────────────────────────
-    brand = await get_brand_context(org_id)
-    history = await get_conversation_history(org_id, prospect_id)
+    org = await get_organization(org_id)
+    brand = org.get("brand_context", {})
+    click_token = get_payment_provider_token(org)
+    conn_id = await _resolve_business_connection_id(org_id, business_connection_id)
+    session_key = f"converza:closer:{org_id}:{prospect_id}"
 
-    # ── 2. Build messages ───────────────────────────────────────────────────
-    system_prompt = _build_system_prompt(brand)
-    messages = [{"role": "system", "content": system_prompt}]
-    messages.extend(history)
-    messages.append({"role": "user", "content": inbound_text})
+    payload = {
+        "org_id": org_id,
+        "prospect_id": prospect_id,
+        "chat_id": chat_id,
+        "inbound_text": inbound_text,
+    }
 
-    # ── 3. Call Groq ────────────────────────────────────────────────────────
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            json={"model": GROQ_MODEL, "messages": messages, "max_tokens": 300},
+    try:
+        draft_json = await run_agent_json(
+            "dm-closer",
+            [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            session_key=session_key,
+            max_tokens=600,
         )
-        resp.raise_for_status()
+        draft = draft_json.get("reply", "").strip()
+        condition = draft_json.get("client_condition", "cold")
+        reason = draft_json.get("condition_reason", "")
+        invoice_required = bool(draft_json.get("invoice_required"))
+        invoice_tier = draft_json.get("invoice_tier")
+    except Exception:
+        draft = "Kechirasiz, men hozir javob bera olmayman."
+        condition = "cold"
+        reason = "hermes_error"
+        invoice_required = False
+        invoice_tier = None
 
-    draft = resp.json()["choices"][0]["message"]["content"].strip()
+    sb.table("prospects").update(
+        {"client_condition": condition, "condition_reason": reason}
+    ).eq("id", prospect_id).execute()
 
-    # ── 4. HITL gate ─────────────────────────────────────────────────────────
     approved_reply = draft
     if HITL_ENABLED:
         decision = await request_approval(
@@ -100,26 +103,44 @@ async def generate_reply(
             context_summary=inbound_text[:200],
         )
         if not decision.approved:
-            return  # human rejected — do not send
+            return
         if decision.edited_reply:
             approved_reply = decision.edited_reply
 
-    # ── 5. Send via Telegram ─────────────────────────────────────────────────
-    async with httpx.AsyncClient(timeout=10) as client:
-        tg_resp = await client.post(
-            f"{TELEGRAM_API}/sendMessage",
-            json={"chat_id": chat_id, "text": approved_reply},
+    is_invoice = invoice_required or "[TRIGGER_INVOICE]" in approved_reply
+    final_text = approved_reply.replace("[TRIGGER_INVOICE]", "").strip()
+
+    if is_invoice and is_configured_provider_token(click_token):
+        if final_text:
+            async with httpx.AsyncClient(timeout=10) as client:
+                msg_resp = await client.post(
+                    f"{TELEGRAM_API}/sendMessage",
+                    json=_telegram_send_payload(chat_id, final_text, conn_id),
+                )
+                msg_resp.raise_for_status()
+        invoice_item = select_invoice_item(brand, invoice_tier)
+        tg_resp = await send_invoice(
+            chat_id, click_token, prospect_id, invoice_item, conn_id
         )
         tg_resp.raise_for_status()
+    else:
+        if is_invoice and not is_configured_provider_token(click_token):
+            if not final_text:
+                final_text = payment_unavailable_prospect_message()
+        async with httpx.AsyncClient(timeout=10) as client:
+            tg_resp = await client.post(
+                f"{TELEGRAM_API}/sendMessage",
+                json=_telegram_send_payload(chat_id, final_text, conn_id),
+            )
+        tg_resp.raise_for_status()
 
-    # ── 6. Log outbound message ──────────────────────────────────────────────
     outbound = MessageCreate(
         org_id=org_id,
         prospect_id=prospect_id,
         direction="outbound",
         content=approved_reply,
         sent_by="ai",
-        agent_model=GROQ_MODEL,
+        agent_model=hermes_model(),
         conversation_id=conversation_id,
     )
     sb.table("messages").insert(outbound.model_dump()).execute()

@@ -1,11 +1,18 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 WORKDIR /app
+ENV PYTHONPATH=/app
 
-COPY requirements.txt .
+RUN adduser --disabled-password --gecos "" appuser
+
+COPY converza_agent ./converza_agent
+COPY converza_mcp ./converza_mcp
+COPY converza_bot/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY converza_bot/ .
+
+USER appuser
 
 EXPOSE 8000
 
